@@ -282,7 +282,6 @@ void NVIDIA::get_samples_and_copy() {
 #endif
 
         for (size_t cur_sample_id=0; cur_sample_id < METRICS_SAMPLE_COUNT; cur_sample_id++) {
-            NVIDIA::get_instant_metrics_nvapi(&metrics_buffer[cur_sample_id], params_p);
 #ifdef HAVE_NVML
         if (nvml_available)
             NVIDIA::get_instant_metrics_nvml(&metrics_buffer[cur_sample_id], params_p);
@@ -291,6 +290,10 @@ void NVIDIA::get_samples_and_copy() {
         if (nvctrl_available)
             NVIDIA::get_instant_metrics_xnvctrl(&metrics_buffer[cur_sample_id]);
 #endif
+            // NVAPI last: the NVML path fills its sample from a cached struct
+            // assignment, which overwrites the whole gpu_metrics and would
+            // wipe the hotspot, VRAM and voltage fields sampled above.
+            NVIDIA::get_instant_metrics_nvapi(&metrics_buffer[cur_sample_id], params_p);
             usleep(METRICS_POLLING_PERIOD_MS * 1000);
         }
 
