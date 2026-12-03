@@ -118,45 +118,54 @@ static void fill_background(ImRect bounds, const ImRect& clip, ImVec4 color) {
 }
 
 static void draw_backgrounds(const HudLayout& layout, ImVec2 origin, ImVec4 inherited,
-                             const ImRect& clip, bool fill_rows = false) {
+                             const ImRect& clip) {
+    float previous_width = 0.0f;
+    float previous_bottom = layout.rows.empty() ? 0.0f : layout.rows.front().bounds.Min.y;
     for (const auto& row : layout.rows) {
-        auto strip = row.bounds;
-        if (fill_rows)
-            strip.Max.x = layout.size.x;
-        strip.Translate(origin);
-        strip.ClipWith(clip);
-        if (strip.GetWidth() <= 0.0f || strip.GetHeight() <= 0.0f)
-            continue;
-        float x = strip.Min.x;
-        for (const auto& cell : row.cells) {
-            auto bounds = cell.bounds;
-            bounds.Translate(origin);
-            if (bounds.Min.x >= strip.Max.x)
-                break;
-            fill_background({{x, strip.Min.y}, {bounds.Min.x, strip.Max.y}}, strip, inherited);
-            fill_background({{bounds.Min.x, bounds.Max.y}, {bounds.Max.x, strip.Max.y}}, strip,
-                            inherited);
-            const auto& style = hud_cell_style(*cell.cell);
-            auto color = style.background_color.empty() ? inherited : style.background_vec;
-            if (const auto* progress = std::get_if<ProgressCell>(cell.cell))
-                color = progress->background_vec;
-            if (cell.nested && cell.nested->size.x > 0.0f && cell.nested->size.y > 0.0f) {
-                const ImRect inner(origin + cell.content.Min,
-                                   origin + cell.content.Min + cell.nested->size);
-                fill_background({bounds.Min, {bounds.Max.x, inner.Min.y}}, strip, color);
-                fill_background({{bounds.Min.x, inner.Max.y}, bounds.Max}, strip, color);
-                fill_background({{bounds.Min.x, inner.Min.y}, {inner.Min.x, inner.Max.y}}, strip,
-                                color);
-                fill_background({{inner.Max.x, inner.Min.y}, {bounds.Max.x, inner.Max.y}}, strip,
-                                color);
-                auto child_clip = inner;
-                child_clip.ClipWith(strip);
-                draw_backgrounds(*cell.nested, inner.Min, color, child_clip, true);
-            } else
-                fill_background(bounds, strip, color);
-            x = bounds.Max.x;
+        auto bounds = row.bounds;
+        if (!layout.trim_background)
+            bounds.Max.x = layout.size.x;
+        const float split = std::min(previous_width, bounds.Max.x);
+        for (auto strip : {ImRect(0.0f, previous_bottom, split, bounds.Max.y),
+                           ImRect(split, bounds.Min.y, bounds.Max.x, bounds.Max.y)}) {
+            strip.Translate(origin);
+            strip.ClipWith(clip);
+            if (strip.GetWidth() <= 0.0f || strip.GetHeight() <= 0.0f)
+                continue;
+            float x = strip.Min.x;
+            for (const auto& cell : row.cells) {
+                auto bounds = cell.bounds;
+                bounds.Translate(origin);
+                bounds.Min.y = strip.Min.y;
+                if (bounds.Min.x >= strip.Max.x)
+                    break;
+                fill_background({{x, strip.Min.y}, {bounds.Min.x, strip.Max.y}}, strip, inherited);
+                fill_background({{bounds.Min.x, bounds.Max.y}, {bounds.Max.x, strip.Max.y}}, strip,
+                                inherited);
+                const auto& style = hud_cell_style(*cell.cell);
+                auto color = style.background_color.empty() ? inherited : style.background_vec;
+                if (const auto* progress = std::get_if<ProgressCell>(cell.cell))
+                    color = progress->background_vec;
+                if (cell.nested && cell.nested->size.x > 0.0f && cell.nested->size.y > 0.0f) {
+                    const ImRect inner(origin + cell.content.Min,
+                                       origin + cell.content.Min + cell.nested->size);
+                    fill_background({bounds.Min, {bounds.Max.x, inner.Min.y}}, strip, color);
+                    fill_background({{bounds.Min.x, inner.Max.y}, bounds.Max}, strip, color);
+                    fill_background({{bounds.Min.x, inner.Min.y}, {inner.Min.x, inner.Max.y}}, strip,
+                                    color);
+                    fill_background({{inner.Max.x, inner.Min.y}, {bounds.Max.x, inner.Max.y}}, strip,
+                                    color);
+                    auto child_clip = inner;
+                    child_clip.ClipWith(strip);
+                    draw_backgrounds(*cell.nested, inner.Min, color, child_clip);
+                } else
+                    fill_background(bounds, strip, color);
+                x = bounds.Max.x;
+            }
+            fill_background({{x, strip.Min.y}, strip.Max}, strip, inherited);
         }
-        fill_background({{x, strip.Min.y}, strip.Max}, strip, inherited);
+        previous_width = bounds.Max.x;
+        previous_bottom = bounds.Max.y;
     }
 }
 
@@ -194,27 +203,31 @@ bool ImGuiCtx::draw(uint32_t w, uint32_t h, Resolution& size, BufferSet* buf, Ba
     }
 
     std::vector<HudWindow> windows;
+    std::string font_path;
     {
         std::lock_guard lock(hud_m);
         windows = hud->windows;
+        font_path = hud->font;
     }
     ImGui::SetCurrentContext(imgui);
     ImPlot::SetCurrentContext(implot);
-    for (auto& window : windows)
-        prepare_hud_fonts(window.table, *fonts);
+    ImVec2 font_extent{};
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = {float(w), float(h)};
 
-    ImGui::NewFrame();
     if (backend == Backend::EGL)
         ImGui_ImplOpenGL3_NewFrame();
+    else
+        ImGui_ImplVulkan_NewFrame();
+    ImGui::NewFrame();
 
     float max_x = 0.0f;
     float max_y = 0.0f;
     for (std::size_t i = 0; i < windows.size(); i++) {
         HudWindow& window = windows[i];
-        const auto layout = layout_hud(window.table, *fonts);
+        const auto layout = layout_hud(window.table, *fonts, font_path);
+        font_extent = ImMax(font_extent, layout.font_extent);
         const uint32_t window_w = std::ceil(layout.size.x);
         const uint32_t window_h = std::ceil(layout.size.y);
         const std::string name = "HUD##" + std::to_string(i);
@@ -237,8 +250,11 @@ bool ImGuiCtx::draw(uint32_t w, uint32_t h, Resolution& size, BufferSet* buf, Ba
         max_y = std::max(max_y, window.position.y + (float)window_h);
     }
 
-    if (!windows.empty())
-        size = {(uint32_t)std::ceil(max_x), (uint32_t)std::ceil(max_y)};
+    // Leave room for small layout changes without reallocating the buffers.
+    if (max_x > w)
+        size.w = static_cast<uint32_t>(std::ceil(max_x + font_extent.x * 4.0f));
+    if (max_y > h)
+        size.h = static_cast<uint32_t>(std::ceil(max_y + font_extent.y * 4.0f));
 
     ImGui::Render();
 

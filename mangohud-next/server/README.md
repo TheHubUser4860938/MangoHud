@@ -14,6 +14,12 @@ If `XDG_CONFIG_HOME` is not set, the fallback path is:
 
 If the file does not exist, or if the HUD table is invalid, MangoHud Next falls back to the built-in default table in `server/config.h`.
 
+## Server Lifetime
+
+The server stays running by default when started manually. Pass `--stop-on-idle`
+to exit after five seconds without clients or server requests. The systemd
+service and D-Bus activation entry pass `--stop-on-idle`.
+
 ## Configuration Format
 
 The config file is YAML. `options` is optional. A layout can be defined as `hud.windows`, or as `hud_table` for a single default window.
@@ -22,7 +28,7 @@ The config file is YAML. `options` is optional. A layout can be defined as `hud.
 options:
   font_size: 24
   fps_limit: 0.0
-  output: layer
+  output: app
 
 hud:
   windows:
@@ -43,10 +49,23 @@ The config file is watched while MangoHud Next is running. Changes are reloaded 
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `font` | string | `default` | Font-file path, or `default` for the bundled font. |
 | `font_size` | integer | `24` | HUD font size. Currently parsed by the config system for renderer use. |
 | `fps_limit` | number | `0` | FPS limit sent to connected clients. `0` disables the limiter. |
 | `no_display` | boolean | `false` | Hide all HUD windows on the server. Recreate the buffer pool, publish transparent frames, then pause HUD rendering while metrics continue. |
-| `output` | string | `layer` | `layer`: Wayland layer-shell; `app`: application Wayland subsurface; `inject`: graphics API injection. Plain X11 falls back to `inject`. Gamescope always uses `layer`. |
+| `output` | string | `app` | `layer`: Wayland layer-shell; `app`: application Wayland subsurface; `inject`: graphics API injection. Plain X11 falls back to `inject`. Gamescope always uses `layer`. |
+
+## Runtime options
+
+```sh
+mangohud-next set_option fps_limit 60
+mangohud-next set_option no_display true
+mangohud-next set_option blacklist '[game.exe, another-game]'
+```
+
+Values follow the config option's type. Changes last until the config reloads
+or the server restarts. `blacklist` and `output` changes do not apply to active
+clients.
 
 ## HUD Visibility over D-Bus
 
@@ -70,7 +89,7 @@ Each entry in `hud.windows` defines one hud window.
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `position` | `[x, y]` | `[10, 10]` | Window position in pixels. |
-| `background` | boolean | `true` | Fill each row through its last cell with content, including leading and internal blanks. Trailing blanks and empty rows stay transparent. |
+| `background` | boolean | `true` | Enable the default table background. |
 | `table` | map | required | Table layout for this window. |
 
 ## Hud Table
@@ -79,9 +98,11 @@ Each entry in `hud.windows` defines one hud window.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `font` | string | inherited | Override the global or parent table font. Icons remain available. |
 | `padding` | number | `0` | Default padding inside each cell, on all four sides. |
 | `col_gap` | number | `8` | Horizontal spacing between columns. |
 | `row_gap` | number | `-2` | Vertical spacing between rows. Negative values tighten rows. |
+| `trim_background` | boolean | `false` | Stop the background at the last cell with content in each row. Leading and internal blanks are still filled. By default, the background extends to the full table width. |
 | `debug_cell_boxes` | boolean | `false` | Draw debug outlines for table cells. |
 
 `rows` is a list of rows. Each row is a YAML list of cells. A cell can be `null` or one of these maps:
@@ -93,6 +114,7 @@ Each entry in `hud.windows` defines one hud window.
 | Format | `format`, `values` | `color`, `font_size`, `font_scale`, `truncate`, `align`, `colspan` | Multiple metrics composed into a single cell using a printf-style template. |
 | Graph | `graph` | none currently used | Graph data. Supports `FRAMETIMES`, `REFRESH_FRAMETIMES`, `APP_FRAMETIMES`, and `HUD_FRAMETIMES`. |
 | Exec | `exec` | `unit`, `color`, `font_size`, `font_scale`, `truncate` | Output of a shell command. |
+| Icon | `icon` | `color`, `font_size`, `font_scale`, `truncate` | Displays icon, see [ICONS.md](ICONS.md) for a list of icons |
 
 Color values are `RRGGBB` or `RRGGBBAA` hex strings, with an optional leading `#`. When `color` is omitted, the default is white.
 
@@ -162,11 +184,17 @@ Available metrics currently include:
 
 | Reference | Keys |
 | --- | --- |
-| `[GPU, index, KEY]` | `LOAD`, `VRAM_USED`, `GTT_USED`, `VRAM_TOTAL`, `VRAM_CLOCK`, `VRAM_TEMP`, `TEMP`, `JUNCTION_TEMP`, `CORE_CLOCK`, `VOLTAGE`, `POWER`, `POWER_LIMIT`, `FAN_SPEED` |
+| `[GPU, index, KEY]` | `NAME`, `LOAD`, `VRAM_USED`, `GTT_USED`, `VRAM_TOTAL`, `VRAM_CLOCK`, `VRAM_TEMP`, `TEMP`, `JUNCTION_TEMP`, `CORE_CLOCK`, `VOLTAGE`, `POWER`, `POWER_LIMIT`, `FAN_SPEED`, `PROCESS_LOAD`, `PROCESS_VRAM_USED`, `PROCESS_GTT_USED` |
 | `[CPU, index, KEY]` | `LOAD`, `FREQ` |
-| `[CPU, KEY]` | `LOAD`, `MAX_LOAD`, `FREQ`, `TEMP`, `POWER` |
+| `[CPU, KEY]` | `LOAD`, `MAX_LOAD`, `FREQ`, `TEMP`, `POWER`, `UNCORE_POWER` |
 | `[RAM, KEY]` | `USED`, `TOTAL`, `SWAP_USED` |
-| `KEY` | `ENGINE_NAME`, `GPU_NAME`, `VULKAN_DRIVER`, `RESOLUTION`, `FPS`, `FRAMETIME`, `FRAMETIME_MIN`, `FRAMETIME_MAX`, `FRAMETIMES`, `REFRESH_FPS`, `REFRESH_FRAMETIME`, `REFRESH_FRAMETIME_MIN`, `REFRESH_FRAMETIME_MAX`, `REFRESH_FRAMETIMES`, `APP_FPS`, `APP_FRAMETIME`, `APP_FRAMETIME_MIN`, `APP_FRAMETIME_MAX`, `APP_FRAMETIMES`, `HUD_FPS`, `HUD_FRAMETIME`, `HUD_FRAMETIME_MIN`, `HUD_FRAMETIME_MAX`, `HUD_FRAMETIMES` |
+| `KEY` | `ENGINE_NAME`, `VULKAN_DRIVER`, `HDR`, `RESOLUTION`, `FPS`, `FRAMETIME`, `FRAMETIME_MIN`, `FRAMETIME_MAX`, `FRAMETIMES`, `REFRESH_FPS`, `REFRESH_FRAMETIME`, `REFRESH_FRAMETIME_MIN`, `REFRESH_FRAMETIME_MAX`, `REFRESH_FRAMETIMES`, `APP_FPS`, `APP_FRAMETIME`, `APP_FRAMETIME_MIN`, `APP_FRAMETIME_MAX`, `APP_FRAMETIMES`, `HUD_FPS`, `HUD_FRAMETIME`, `HUD_FRAMETIME_MIN`, `HUD_FRAMETIME_MAX`, `HUD_FRAMETIMES` |
+
+`NAME` uses `amdgpu.ids` for AMD and NVML for NVIDIA, falling back to `pci.ids`
+or the device IDs.
+
+`UNCORE_POWER` reports power from the RAPL domain named `uncore`. Its scope
+depends on the hardware; it should not be assumed to represent GPU-only power.
 
 `FRAMETIME_MIN` and `FRAMETIME_MAX` report the minimum and maximum frametime in
 milliseconds over the same roughly 500 ms sample window as `FPS` and `FRAMETIME`.
@@ -176,11 +204,14 @@ return `0` until two samples establish an interval. The `APP_`, `HUD_`, and
 200-interval history, including initial zero padding. `FRAME_COUNT` reports the
 cumulative number of rendered frames received by the server.
 
+`HDR` reports the application's color space as `HDR`, `SDR`, or `UNKNOWN`.
+
 ```yaml
 hud_table:
   rows:
     - [ {text: "Min frametime"}, {value: FRAMETIME_MIN, precision: 2} ]
     - [ {text: "Max frametime"}, {value: FRAMETIME_MAX, precision: 2} ]
+    - [ {text: HDR}, {value: HDR} ]
 ```
 
 Some single-name references are backed by small shell commands:
@@ -209,7 +240,7 @@ Some single-name references are backed by small shell commands:
 options:
   font_size: 24
   fps_limit: 0.0
-  output: layer
+  output: app
 
 hud_table:
   rows:

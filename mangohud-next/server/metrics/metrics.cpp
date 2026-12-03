@@ -129,14 +129,17 @@ void Metrics::add_client_pid(pid_t pid) {
 void Metrics::update() {
     while (!stop.load()) {
         MetricTable new_metrics;
+        std::unordered_map<pid_t, MetricTable> new_gpu_metrics;
+        const auto clients = snapshot(ipc.clients, ipc.clients_mtx);
         const auto now = std::chrono::steady_clock::now();
         for (const auto& [i, gpu] : enumerate(gpus.available())) {
+            const std::string gpu_index = "GPU" + std::to_string(i);
+            new_metrics[gpu_index]["NAME"] = {gpu->name};
             gpu->stop_polling_if_idle(now, std::chrono::seconds(3));
             if (!gpu->polling_active())
                 continue;
 
             auto gpu_metrics = gpu->get_system_metrics();
-            std::string gpu_index = "GPU" + std::to_string(i);
             new_metrics[gpu_index]["LOAD"] = {gpu_metrics.load, "%"};
             new_metrics[gpu_index]["VRAM_USED"] = {gpu_metrics.vram_used, "GiB"};
             new_metrics[gpu_index]["GTT_USED"] = {gpu_metrics.gtt_used, "GiB"};
@@ -150,6 +153,14 @@ void Metrics::update() {
             new_metrics[gpu_index]["POWER"] = {(int)gpu_metrics.power_usage, "W"};
             new_metrics[gpu_index]["POWER_LIMIT"] = {(int)gpu_metrics.power_limit, "W"};
             new_metrics[gpu_index]["FAN_SPEED"] = {gpu_metrics.fan_speed, gpu_metrics.fan_rpm ? "RPM" : "%"};
+
+            for (const auto& client : clients) {
+                const auto process = gpu->get_process_metrics(client->pid);
+                auto& process_metrics = new_gpu_metrics[client->pid][gpu_index];
+                process_metrics["PROCESS_LOAD"] = {process.load, "%"};
+                process_metrics["PROCESS_VRAM_USED"] = {process.vram_used, "GiB"};
+                process_metrics["PROCESS_GTT_USED"] = {process.gtt_used, "GiB"};
+            }
         }
 
         cpu.poll();
@@ -158,6 +169,7 @@ void Metrics::update() {
         new_metrics["CPU"]["FREQ"] = {cpu_metrics.frequency, "MHz"};
         new_metrics["CPU"]["TEMP"] = {cpu_metrics.temp, "°C"};
         new_metrics["CPU"]["POWER"] = {(int)cpu_metrics.power, "W"};
+        new_metrics["CPU"]["UNCORE_POWER"] = {(int)cpu_metrics.uncore_power, "W"};
 
         auto core_metrics = cpu.get_core_info();
 
@@ -186,6 +198,7 @@ void Metrics::update() {
         {
             std::lock_guard lock(m);
             new_metrics.swap(metrics);
+            new_gpu_metrics.swap(client_gpu_metrics);
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -211,8 +224,8 @@ void Metrics::update_client() {
             auto& hud_stats = client->stats_for(SampleType::Hud);
 
             metrics["ENGINE_NAME"] = {engine_name(client->pEngineName)};
-            metrics["GPU_NAME"] = {client->gpuName};
             metrics["VULKAN_DRIVER"] = {client->vulkanDriver};
+            metrics["HDR"] = {client->hdr.status()};
             metrics["FOCUSED"] = {client->focused() ? "true" : "false"};
             metrics["FOCUSED_SEATS"] = {join_strings(client->focused_seats, ",")};
             if (client->resolutionWidth && client->resolutionHeight)
@@ -314,7 +327,21 @@ std::string Metrics::clients_json_snapshot() {
         append_json_value(out, std::stoll(client->first));
         out += ",\"metrics\":";
         out += metrics_to_json(client->second);
-        out.push_back('}');
+        out += ",\"gpus\":{";
+        if (auto it = client_gpu_metrics.find(std::stoll(client->first)); it != client_gpu_metrics.end()) {
+            std::vector<std::string> groups;
+            for (const auto& [group, metrics] : it->second)
+                groups.push_back(group);
+            std::sort(groups.begin(), groups.end());
+            for (const auto& group : groups) {
+                if (group != groups.front())
+                    out.push_back(',');
+                append_json_string(out, group);
+                out.push_back(':');
+                out += metrics_to_json(it->second.at(group));
+            }
+        }
+        out += "}}";
     }
     out += "]}";
 
@@ -343,13 +370,20 @@ Metric Metrics::get(const char* a, const char* b, const pid_t pid = 0)
     }
 
     size_t gpu_index = 0;
-    if (parse_gpu_index(a, gpu_index)) {
+    if (std::strcmp(b, "NAME") != 0 && parse_gpu_index(a, gpu_index)) {
         auto available_gpus = gpus.available();
         if (gpu_index < available_gpus.size())
             available_gpus[gpu_index]->request_polling();
     }
 
     std::lock_guard<std::mutex> lock(m);
+
+    if (auto client = client_gpu_metrics.find(pid); client != client_gpu_metrics.end()) {
+        if (auto group = client->second.find(a); group != client->second.end()) {
+            if (auto metric = group->second.find(b); metric != group->second.end())
+                return metric->second;
+        }
+    }
 
     const auto* outer = &metrics;
     std::string str = std::to_string(pid);
@@ -376,7 +410,7 @@ void Metrics::populate_tables(const std::vector<std::shared_ptr<Client>>& client
 
     HudConfig local;
     {
-        std::lock_guard lock(cfg->m);
+        std::shared_lock lock(cfg->m);
         local = *cfg->hud;
     }
 
@@ -391,6 +425,7 @@ void Metrics::populate_tables(const std::vector<std::shared_ptr<Client>>& client
             continue;
 
         HudConfig out;
+        out.font = cfg->get<std::string>("font");
         out.windows.clear();
         out.windows.reserve(local.windows.size());
 
@@ -408,12 +443,14 @@ void Metrics::populate_tables(const std::vector<std::shared_ptr<Client>>& client
 
 void Metrics::assign_values(hudTable* t, pid_t pid, hudTable* render_table) {
     render_table->rows.clear();
+    render_table->font = t->font;
     render_table->cols = t->cols;
     render_table->padding = t->padding;
-    render_table->font_size = t->font_size;
+    render_table->font_size = cfg->get<int>("font_size");
     render_table->col_gap = t->col_gap;
     render_table->row_gap = t->row_gap;
     render_table->debug_cell_boxes = t->debug_cell_boxes;
+    render_table->trim_background = t->trim_background;
     render_table->rows.reserve(t->rows.size());
     for (auto& row : t->rows) {
         std::vector<MaybeCell> parsed_row;

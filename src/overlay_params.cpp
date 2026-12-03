@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <cctype>
 #include <array>
-#include <atomic>
 #include <functional>
 #include <spdlog/spdlog.h>
 #include <vulkan/vulkan_core.h>
@@ -49,7 +48,9 @@ std::unique_ptr<fpsMetrics> fpsmetrics;
 std::mutex config_mtx;
 std::condition_variable config_cv;
 bool config_ready = false;
-static std::atomic<std::shared_ptr<overlay_params>> g_params;
+static std::shared_ptr<overlay_params> g_params;
+static std::mutex params_mtx;
+std::unique_ptr<GPUS> gpus = nullptr;
 std::shared_ptr<fpsLimiter> fps_limiter;
 
 #if __cplusplus >= 201703L
@@ -765,6 +766,7 @@ set_parameters_from_options(struct overlay_params *params)
       params->enabled[OVERLAY_PARAM_ENABLED_hide_fps_superscript] = 0;
       params->enabled[OVERLAY_PARAM_ENABLED_dynamic_frame_timing] = 0;
       params->enabled[OVERLAY_PARAM_ENABLED_temp_fahrenheit] = 0;
+      params->enabled[OVERLAY_PARAM_ENABLED_dx_api] = 0;
       params->enabled[OVERLAY_PARAM_ENABLED_duration] = false;
       params->enabled[OVERLAY_PARAM_ENABLED_core_bars] = false;
       params->enabled[OVERLAY_PARAM_ENABLED_read_cfg] = read_cfg;
@@ -1224,9 +1226,19 @@ parse_overlay_config(struct overlay_params *params,
    }
 
    auto snapshot = std::make_shared<overlay_params>(*params);
-   g_params.store(std::move(snapshot), std::memory_order_release);
+   std::shared_ptr<overlay_params> prev_params;
+   {
+      std::lock_guard<std::mutex> lock(params_mtx);
+      prev_params = std::move(g_params);
+      g_params = std::move(snapshot);
+   }
 
-   fps_limiter = std::make_unique<fpsLimiter>(params->fps_limit_method ? false : true);
+   // a preset switch keeps the limit picked with toggle_fps_limit, unless the preset changes fps_limit
+   size_t fps_limits_idx = 0;
+   if (use_existing_preset && fps_limiter && prev_params && prev_params->fps_limit == params->fps_limit)
+      fps_limits_idx = fps_limiter->limit_index();
+
+   fps_limiter = std::make_unique<fpsLimiter>(params->fps_limit_method ? false : true, fps_limits_idx);
 
    if (!gpus)
       gpus = std::make_unique<GPUS>();
@@ -1243,7 +1255,11 @@ parse_overlay_config(struct overlay_params *params,
 
 std::shared_ptr<overlay_params> get_params() {
     for (;;) {
-        auto p = g_params.load(std::memory_order_acquire);
+        std::shared_ptr<overlay_params> p;
+        {
+            std::lock_guard<std::mutex> lock(params_mtx);
+            p = g_params;
+        }
         if (p) return p;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
@@ -1296,6 +1312,18 @@ bool parse_preset_config(int preset, struct overlay_params *params){
 void add_to_options(struct overlay_params *params, std::string option, std::string value){
    HUDElements.options.push_back({option, value});
    params->options[option] = value;
+}
+
+// override an earlier option instead of adding a second HUD element for it
+static void set_option(struct overlay_params *params, const std::string& option, const std::string& value){
+   for (auto& o : HUDElements.options) {
+      if (o.first == option) {
+         o.second = value;
+         params->options[option] = value;
+         return;
+      }
+   }
+   add_to_options(params, option, value);
 }
 
 void presets(int preset, struct overlay_params *params, bool inherit) {
@@ -1381,9 +1409,11 @@ void presets(int preset, struct overlay_params *params, bool inherit) {
          add_to_options(params, "present_mode", "0");
          add_to_options(params, "proc_vram", "0");
          add_to_options(params, "procmem", "0");
+         add_to_options(params, "cgroup_mem", "0");
          add_to_options(params, "display_server", "0");
          add_to_options(params, "gpu_efficiency", "0");
          add_to_options(params, "cpu_efficiency", "0");
+         add_to_options(params, "cpu_max_core_load", "0");
 
          // Disable some options if steamdeck / other known handhelds
          if (!gpus)
@@ -1405,5 +1435,30 @@ void presets(int preset, struct overlay_params *params, bool inherit) {
 
          break;
 
+   }
+
+   if (!gpus)
+      gpus = std::make_unique<GPUS>(params);
+
+   for (const auto& gpu : gpus->available_gpus) {
+      if (!gpu || !gpu->is_steam_frame())
+         continue;
+
+      add_to_options(params, "gpu_voltage", "0");
+      add_to_options(params, "gpu_power_limit", "0");
+      add_to_options(params, "gpu_efficiency", "0");
+      add_to_options(params, "gpu_fan", "0");
+      add_to_options(params, "gpu_junction_temp", "0");
+      if (!file_exists("/run/power-monitor/power/gfx"))
+         add_to_options(params, "gpu_power", "0");
+      add_to_options(params, "network", "");
+      if (preset == 4) {
+         add_to_options(params, "ram_temp", "0");
+         set_option(params, "cgroup_mem", "1");
+#ifdef HAVE_FEX
+         add_to_options(params, "fex_stats", "status+apptype+hotthreads+jitload+sigbus+smc+softfloat");
+#endif
+      }
+      break;
    }
 }

@@ -41,7 +41,7 @@ static std::string resolve_wayland_display(pid_t pid, const char* display)
 static OutputMode configured_output_mode(MangoHudServer* server)
 {
     if (!server || !server->config)
-        return OutputMode::Layer;
+        return OutputMode::App;
 
     const auto& output = server->config->get<std::string>("output");
     if (output == "app")
@@ -52,7 +52,7 @@ static OutputMode configured_output_mode(MangoHudServer* server)
         return OutputMode::Inject;
 
     SPDLOG_ERROR("invalid output mode '{}', expected 'app', 'layer' or 'inject'", output);
-    return OutputMode::Layer;
+    return OutputMode::App;
 }
 
 Client::Client(pid_t pid_, IPCServer* ipc_, MangoHudServer* server_, sd_bus* bus_)
@@ -99,89 +99,7 @@ void Client::init(std::shared_ptr<Client>& shared) {
     setup_handshake("import_failed", &import_failed_slot,
                     &Client::on_import_failed, shared);
 
-    stop_eventfd = eventfd(0, EFD_CLOEXEC);
-    if (stop_eventfd < 0) { set_dead(); return; }
-
-    work_eventfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (work_eventfd < 0) { set_dead(); return; }
-
-    event = nullptr;
-    int r = sd_event_new(&event);
-    if (r < 0) {
-        SPDLOG_ERROR("sd_event_new {} ({})", r, strerror(-r));
-        set_dead();
-        return;
-    }
-
-    r = sd_bus_attach_event(bus, event, 0);
-    if (r < 0) {
-        SPDLOG_ERROR("sd_bus_attach_event {} ({})", r, strerror(-r));
-        sd_event_unref(event);
-        event = nullptr;
-        set_dead();
-        return;
-    }
-
-    if (work_eventfd < 0) {
-        SPDLOG_ERROR("eventfd(work) failed ({})", strerror(errno));
-        set_dead();
-        return;
-    }
-
-    stop_src = nullptr;
-    auto* stop_weak = new std::weak_ptr<Client>(shared);
-    r = sd_event_add_io(event, &stop_src, stop_eventfd, EPOLLIN, &Client::on_stop_event, stop_weak);
-    if (r < 0) {
-        SPDLOG_ERROR("sd_event_add_io(stop_eventfd) {} ({})", r, strerror(-r));
-        sd_event_unref(event);
-        delete stop_weak;
-        event = nullptr;
-        set_dead();
-        return;
-    } else {
-        sd_event_source_set_destroy_callback(stop_src, [](void* p) {
-            delete static_cast<std::weak_ptr<Client>*>(p);
-        });
-    }
-
-    work_src = nullptr;
-    auto* work_weak = new std::weak_ptr<Client>(shared);
-    r = sd_event_add_io(event, &work_src, work_eventfd, EPOLLIN, &Client::on_work_event, work_weak);
-    if (r < 0) {
-        sd_event_unref(event);
-        event = nullptr;
-        delete work_weak;
-        SPDLOG_ERROR("sd_event_add_io(work_eventfd) {} ({})", r, strerror(-r));
-        set_dead();
-        return;
-    } else {
-        sd_event_source_set_destroy_callback(work_src, [](void* p) {
-            delete static_cast<std::weak_ptr<Client>*>(p);
-        });
-    }
-
     thread = std::thread([this] { dbus_thread(); });
-}
-
-int Client::on_stop_event(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
-    (void)revents;
-    (void)userdata;
-
-    uint64_t v = 0;
-    for (;;) {
-        ssize_t n = read(fd, &v, sizeof(v));
-        if (n > 0) {
-            break;
-        }
-        if (n == -1 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-
-    sd_event *e = sd_event_source_get_event(s);
-    sd_event_exit(e, 0);
-    return 0;
 }
 
 int Client::on_bus_disconnected(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
@@ -198,9 +116,27 @@ int Client::on_bus_disconnected(sd_bus_message *m, void *userdata, sd_bus_error 
 void Client::dbus_thread() {
     pthread_setname_np(pthread_self(), ("c_dbus " + std::to_string(pid)).substr(0, 15).c_str());
 
-    int r = sd_event_loop(event);
-    if (r < 0 && !stop.load())
-        SPDLOG_ERROR("sd_event_loop {} ({})", r, strerror(-r));
+    while (!stop.load() && active.load()) {
+        int r;
+        do {
+            r = sd_bus_process(bus, nullptr);
+        } while (r > 0 && !stop.load() && active.load());
+        if (r < 0) {
+            SPDLOG_DEBUG("client bus processing failed: {} ({})", r, strerror(-r));
+            break;
+        }
+        if (stop.load() || !active.load())
+            break;
+        process_work();
+        if (stop.load() || !active.load())
+            break;
+        r = sd_bus_wait(bus, 10000);
+        if (r < 0 && r != -EINTR) {
+            SPDLOG_DEBUG("client bus wait failed: {} ({})", r, strerror(-r));
+            break;
+        }
+    }
+    set_dead();
 
     SPDLOG_DEBUG("dbus thread exited");
 }
@@ -344,14 +280,14 @@ int Client::resolution(sd_bus_message* m, void* userdata, sd_bus_error*) {
 }
 
 void Client::send_dmabuf(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
-                         ExportMethod method)
+                         ExportMethod method, uint64_t generation)
 {
     if (output_mode == OutputMode::Layer) {
         send_dmabuf_wayland(buffers, width, height, method);
         return;
     }
 
-    send_dmabuf_ipc(buffers, width, height, method);
+    send_dmabuf_ipc(buffers, width, height, method, generation);
 }
 
 void Client::send_dmabuf_wayland(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
@@ -371,7 +307,7 @@ void Client::send_dmabuf_wayland(const std::vector<BufferSet>& buffers, uint32_t
 }
 
 void Client::send_dmabuf_ipc(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
-                             ExportMethod method)
+                             ExportMethod method, uint64_t generation)
 {
     if (buffers.empty()) {
         SPDLOG_ERROR("renderer: failed to export buffers, no buffers available");
@@ -413,7 +349,7 @@ void Client::send_dmabuf_ipc(const std::vector<BufferSet>& buffers, uint32_t wid
     if (!self)
         return;
 
-    post([self, modifier, offset, stride, fourcc, plane_size, opaque_size,
+    post([self, generation, modifier, offset, stride, fourcc, plane_size, opaque_size,
           opaque_offset, resolution, fds = std::move(fds)]() {
         SPDLOG_DEBUG("sending dmabuf");
         sd_bus_message* msg = nullptr;
@@ -426,7 +362,8 @@ void Client::send_dmabuf_ipc(const std::vector<BufferSet>& buffers, uint32_t wid
 
         ret = sd_bus_message_append(
             msg,
-            "tuuutttuu",
+            "ttuuutttuu",
+            generation,
             modifier,
             offset,
             stride,
@@ -545,9 +482,10 @@ int Client::frame_samples(sd_bus_message* m, void* userdata, sd_bus_error* ret_e
         return 0;
 
     int x11_focused = 0;
-    int r = sd_bus_message_read(m, "b", &x11_focused);
-    if (r <= 0) {
-        SPDLOG_ERROR("frame_samples: missing X11 focus ({})", r);
+    int32_t hdr_status = -1;
+    int r = sd_bus_message_read(m, "bi", &x11_focused, &hdr_status);
+    if (r <= 0 || hdr_status < -1 || hdr_status > 1) {
+        SPDLOG_ERROR("frame_samples: invalid focus or HDR status ({})", r);
         return r < 0 ? r : -EINVAL;
     }
     std::vector<std::string> focused_seats;
@@ -585,6 +523,7 @@ int Client::frame_samples(sd_bus_message* m, void* userdata, sd_bus_error* ret_e
     std::lock_guard client_lock(self->m);
     self->focused_seats = std::move(focused_seats);
     self->x11_focused = x11_focused;
+    self->hdr = HDR{static_cast<HDR::State>(hdr_status)};
     for (;;) {
         uint8_t type_raw = 0;
         uint64_t seq = 0, t_ns = 0;
@@ -610,31 +549,13 @@ void Client::set_dead() {
     active.store(false);
 }
 
-int Client::on_work_event(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
-    auto* w = static_cast<std::weak_ptr<Client>*>(userdata);
-    auto self = w->lock();
-    if (!self)
-        return 0;
-    if (!self->active.load())
-        return 0;
-
-    uint64_t v = 0;
-    while (read(fd, &v, sizeof(v)) == sizeof(v)) {}
-
-    for (;;) {
-        std::packaged_task<void()> task;
-        {
-            std::lock_guard<std::mutex> lock(self->work_mtx);
-            if (self->work_q.empty())
-                return 0;
-
-            task = std::move(self->work_q.front());
-            self->work_q.pop();
-        }
+void Client::process_work() {
+    auto work = take(work_q, work_mtx);
+    while (!work.empty() && active.load() && !stop.load()) {
+        auto task = std::move(work.front());
+        work.pop();
         task();
     }
-
-    return 0;
 }
 
 Client::~Client() {
@@ -645,31 +566,12 @@ Client::~Client() {
     sd_bus_slot_unref(frame_slot);
     sd_bus_slot_unref(import_failed_slot);
 
-    sd_event_source_disable_unref(stop_src);
-    stop_src = nullptr;
-
-    sd_event_source_disable_unref(work_src);
-    work_src = nullptr;
-
-    sd_bus_detach_event(bus);
-
-    sd_event_unref(event);
-    event = nullptr;
-
     if (bus) {
         sd_bus_unref(bus);
         bus = nullptr;
     }
 
-    if (work_eventfd >= 0) {
-        close(work_eventfd);
-        work_eventfd = -1;
-    }
 
-    if (stop_eventfd >= 0) {
-        close(stop_eventfd);
-        stop_eventfd = -1;
-    }
 }
 
 void Client::stop_and_join() {
@@ -677,18 +579,6 @@ void Client::stop_and_join() {
         std::lock_guard lock(m);
         stop.store(true, std::memory_order_release);
     }
-    uint64_t one = 1;
-    for (;;) {
-        ssize_t n = write(stop_eventfd, &one, sizeof(one));
-        if (n == (ssize_t)sizeof(one)) {
-            break;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-
     if (thread.joinable()) {
         thread.join();
     }
@@ -764,9 +654,9 @@ void Client::frame_ready(int idx, unique_fd fd, std::shared_ptr<Renderer::Resour
         return;
     }
 
-    post([self, idx, fd = std::move(fd)]() {
-        int r = sd_bus_emit_signal(self->bus, kObjPath, kIface, "frame_ready", "uh",
-                                   static_cast<uint32_t>(idx), fd.get());
+    post([self, idx, resources = std::move(resources), fd = std::move(fd)]() {
+        int r = sd_bus_emit_signal(self->bus, kObjPath, kIface, "frame_ready", "uht",
+                                   static_cast<uint32_t>(idx), fd.get(), resources->generation);
         if (r < 0) {
             SPDLOG_ERROR("sd_bus_emit_signal {} ({})", r, strerror(-r));
             return r;
@@ -798,15 +688,22 @@ int Client::on_frame(sd_bus_message* m, void* userdata, sd_bus_error*) {
         return 0;
 
     uint32_t idx = 0;
-    int fd;
-    int r = sd_bus_message_read(m, "uh", &idx, &fd);
-    if (r < 0) {
+    int fd = -1;
+    uint64_t generation = 0;
+    int r = sd_bus_message_read(m, "uht", &idx, &fd, &generation);
+    if (r <= 0) {
         SPDLOG_ERROR("sd_bus_call_method {} ({})", r, strerror(-r));
         return r;
     }
 
-    if (self->renderer)
-        self->renderer->frame_ready(static_cast<int>(idx), unique_fd::dup(fd));
+    if (self->renderer) {
+        auto resources = self->renderer->get_resources();
+        if (!resources || resources->generation != generation) {
+            SPDLOG_DEBUG("Ignoring released buffer from old pool: generation={} idx={}", generation, idx);
+            return 0;
+        }
+        self->renderer->frame_ready(static_cast<int>(idx), unique_fd::dup(fd), std::move(resources));
+    }
     return 0;
 }
 

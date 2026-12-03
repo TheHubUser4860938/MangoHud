@@ -1,9 +1,5 @@
 #pragma once
-#if defined(HAVE_LIBSYSTEMD)
-#include <systemd/sd-bus.h>
-#elif defined(HAVE_LIBELOGIND)
-#include <elogind/sd-bus.h>
-#endif
+#include <sd-bus.h>
 #include <cstdint>
 #include <vector>
 #include <drm/drm_fourcc.h>
@@ -32,7 +28,7 @@ public:
     IPCServer(MangoHudServer *server_);
 
     void start();
-    bool should_stop();
+    bool should_stop(bool stop_on_idle);
     void record_server_request();
     void prune_clients();
     std::shared_ptr<Client> focused_client(std::string_view display);
@@ -61,6 +57,7 @@ private:
     static int on_request_fd(sd_bus_message *m, void *userdata, sd_bus_error*);
     static int on_get_clients(sd_bus_message *m, void *userdata, sd_bus_error*);
     static int on_get_system(sd_bus_message *m, void *userdata, sd_bus_error*);
+    static int on_set_option(sd_bus_message *m, void *userdata, sd_bus_error*);
     static int on_hide_hud(sd_bus_message *m, void *userdata, sd_bus_error*);
     static int on_toggle_hud(sd_bus_message *m, void *userdata, sd_bus_error*);
 };

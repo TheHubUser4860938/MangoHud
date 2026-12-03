@@ -1,14 +1,5 @@
-sdbus_lib_dep = dependency('libsystemd', required: false)
-if sdbus_lib_dep.found()
-  sdbus_args = ['-DHAVE_LIBSYSTEMD']
-else
-  sdbus_lib_dep = dependency('libelogind')
-  sdbus_args = ['-DHAVE_LIBELOGIND']
-endif
-sdbus_dep = declare_dependency(
-  dependencies: [sdbus_lib_dep],
-  compile_args: sdbus_args,
-)
+subproject('basu', default_options: ['default_library=static', 'werror=false', 'libcap=disabled'])
+sdbus_dep = dependency('basu')
 
 ipc_inc = include_directories('.')
 
@@ -16,6 +7,7 @@ ipc_abi_inputs = files(
   'client.h',
   'ipc.h',
   'ipc_client.h',
+  '../render/colors.h',
   'protocol.h',
   'client.cpp',
   'ipc.cpp',

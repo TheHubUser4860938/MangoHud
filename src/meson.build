@@ -32,6 +32,7 @@ overlay_spv = []
 foreach s : ['overlay.frag', 'overlay.vert']
   overlay_spv += custom_target(
     s + '.spv.h', input : s, output : s + '.spv.h',
+    depend_files : files('../mangohud-next/client/colors.glsl'),
     command : [glslang, '-V', '-x', '-o', '@OUTPUT@', '@INPUT@'])
 endforeach
 
@@ -39,6 +40,8 @@ util_files = files(
   'mesa/util/os_socket.c',
   'mesa/util/os_time.c',
 )
+
+next_client_inc = include_directories('../mangohud-next/client')
 
 vklayer_files = files(
   'hud_elements.cpp',
@@ -80,7 +83,7 @@ if is_unixy
     'iostats.cpp',
     'notify.cpp',
     'elfhacks.c',
-    'real_dlsym.c',
+    '../mangohud-next/client/real_dlsym.c',
     'pci_ids.cpp',
     'battery.cpp',
     'control.cpp',
@@ -173,10 +176,20 @@ link_args = cc.get_supported_link_arguments(['-Wl,-Bsymbolic-functions', '-Wl,-z
 # meson fails to check version-script so just force add
 link_args += '-Wl,--version-script,@0@'.format(join_paths(meson.current_source_dir(), 'mangohud.version'))
 
+if is_unixy and get_option('with_wayland').enabled() and dep_wayland_client.version().version_compare('>=1.24')
+  pre_args += '-DHAVE_WAYLAND_COLOR_TRACKING'
+  vulkan_color_files = files('wayland_color.cpp')
+  shim_wayland_dep = dep_wayland_client.partial_dependency(compile_args: true, includes: true)
+else
+  vulkan_color_files = []
+  shim_wayland_dep = declare_dependency()
+endif
+
 mangohud_static_lib = static_library(
   'MangoHud',
   mangohud_version,
   files('vulkan.cpp'),
+  vulkan_color_files,
   util_files,
   vk_enum_to_str,
   vk_dispatch_table,
@@ -188,6 +201,7 @@ mangohud_static_lib = static_library(
     vulkan_wsi_args
     ],
   cpp_args : [
+    '-DMANGOHUD_VULKAN_COLOR_TRACKING',
     pre_args,
     vulkan_wsi_args
     ],
@@ -206,7 +220,7 @@ mangohud_static_lib = static_library(
     windows_deps,
     implot_dep,
     mangohud_version_dep],
-  include_directories : [inc_common],
+  include_directories : [inc_common, next_client_inc],
   link_args : link_args,
   link_with: mangohud_legacy_gpu_wrapper,
   install_dir : libdir_mangohud,
@@ -249,7 +263,7 @@ mangohud_opengl_shared_lib = shared_library(
     dep_vulkan_utility_libraries,
     windows_deps,
     implot_dep],
-  include_directories : [inc_common],
+  include_directories : [inc_common, next_client_inc],
   link_args : link_args,
   link_with: mangohud_static_lib,
   install_dir : libdir_mangohud,
@@ -285,6 +299,7 @@ if get_option('mangoapp')
       dep_x11,
       dep_wayland_client,
       glfw3_dep,
+      xi_dep,
       implot_dep
     ],
     include_directories : [inc_common],
@@ -308,19 +323,15 @@ if is_unixy
     'MangoHud_shim',
     files(
       'gl/shim.c',
-      'real_dlsym.c',
+      'gl/wayland_shim.c',
+      '../mangohud-next/client/real_dlsym.c',
       'elfhacks.c'
     ),
-    dependencies : [
-      dep_dl
-    ],
+    dependencies : [dep_dl, shim_wayland_dep],
     c_args : [
       pre_args
     ],
-    cpp_args : [
-      pre_args
-    ],
-    include_directories : [inc_common],
+    include_directories : [inc_common, next_client_inc],
     install_dir : libdir_mangohud,
     install: true
   )

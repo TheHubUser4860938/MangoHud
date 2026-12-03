@@ -1,6 +1,6 @@
 #pragma once
-#include <vulkan/vulkan.h>
 #include "imgui.h"
+#include <vulkan/vulkan.h>
 #include <unordered_map>
 #include <stdint.h>
 #include <mutex>
@@ -82,8 +82,8 @@ public:
 
     constexpr const char* status() const {
         switch (state) {
-        case State::On: return "ON";
-        case State::Off: return "OFF";
+        case State::On: return "HDR";
+        case State::Off: return "SDR";
         default: return "UNKNOWN";
         }
     }

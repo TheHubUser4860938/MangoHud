@@ -27,6 +27,7 @@ struct shm_buffer {
 
     IPCClient* ipc = nullptr;
     int idx = -1;
+    uint64_t generation = 0;
     unique_fd dmabuf_fd;
     int modifier = 0;
     int width = 0;
@@ -176,7 +177,6 @@ struct surface_data {
     wl_surface* surface = nullptr;
     wl_event_queue* queue = nullptr;
     bool app_feedback_via_commit = false;
-    uint64_t hud_update_seq = 0;
     wl_surface* overlay_surf = nullptr;
     wl_subsurface* sub_surf = nullptr;
     wp_viewport* viewport = nullptr;
@@ -306,6 +306,12 @@ public:
 
         return request_app_presentation_feedback(surf_data, *globals, surf_data->surface,
                                                  max_sampled_app_feedback_pending);
+    }
+
+    template <typename Surface>
+    wl_surface* native_surface(Surface key) {
+        auto data = get_surface(key);
+        return data ? data->surface : nullptr;
     }
 
 private:

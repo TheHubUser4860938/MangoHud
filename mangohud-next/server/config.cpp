@@ -1,5 +1,6 @@
 #include <yaml-cpp/yaml.h>
 #include <string_view>
+#include <unordered_map>
 #include <cstdint>
 #include <cmath>
 #include <spdlog/spdlog.h>
@@ -8,6 +9,8 @@
 #include "config.h"
 #include "common/table_structs.h"
 #include "string_utils.h"
+#include "IconsForkAwesome.h"
+#include "icon_lookup.h"
 
 static constexpr const char* default_cell_color = "FFFFFFFF";
 static constexpr const char* default_progress_background_color = "303030FF";
@@ -39,6 +42,20 @@ static bool validate_table(const YAML::Node& table) {
             SPDLOG_ERROR("table padding must be a number");
             return false;
         }
+    }
+
+    if (const auto trim_background = table["trim_background"]) {
+        try {
+            trim_background.as<bool>();
+        } catch (const YAML::BadConversion&) {
+            SPDLOG_ERROR("table trim_background must be a boolean");
+            return false;
+        }
+    }
+
+    if (const auto font = table["font"]; font && !font.IsScalar()) {
+        SPDLOG_ERROR("table font must be a string");
+        return false;
     }
 
     const auto cols = table["cols"];
@@ -251,6 +268,7 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
     YAML::Node rows = table_node["rows"];
     table.rows.clear();
     table.font_size = font_size;
+    table.font = table_node["font"] ? table_node["font"].as<std::string>() : std::string();
     std::size_t cols = 0;
     for (auto row : rows) {
         std::vector<MaybeCell> parsed_row;
@@ -351,6 +369,22 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
                 append_colspan_placeholders(parsed_row, tc.style);
                 continue;
             }
+
+            if (cell["icon"]) {
+                const std::string icon_name = cell["icon"].as<std::string>();
+                const std::string_view icon = lookup_icon(icon_name);
+                TextCell ic;
+                if (!icon.empty()) {
+                    ic.text = std::string(icon);
+                    ic.color = cell["color"] ? cell["color"].as<std::string>() : default_cell_color;
+                    ic.style = parse_cell_style(cell);
+                    parsed_row.push_back(Cell{ic});
+                    append_colspan_placeholders(parsed_row, ic.style);
+                    continue;
+                } else {
+                    SPDLOG_WARN("unknown icon name '{}'", icon_name);
+                }
+            }
         }
 
         cols = std::max(cols, parsed_row.size());
@@ -365,14 +399,44 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
         table.row_gap = table_node["row_gap"].as<float>();
     if (table_node["debug_cell_boxes"])
         table.debug_cell_boxes = table_node["debug_cell_boxes"].as<bool>();
+    if (table_node["trim_background"])
+        table.trim_background = table_node["trim_background"].as<bool>();
     return true;
 }
 
+std::optional<std::string> Config::set_option(std::string_view key, const std::string& text) {
+    const auto spec = possible_.find(key);
+    if (spec == possible_.end())
+        return "unknown option: " + std::string(key);
+    // TODO: Apply blacklist changes to running clients.
+    if (key == "output") {
+        // TODO: Support changing output mode for existing client surfaces.
+        return "output cannot be changed at runtime (yet)";
+    }
+
+    std::optional<Value> value;
+    try {
+        const auto node = spec->second.type == String ? YAML::Node(text) : YAML::Load(text);
+        value = to_value(spec->second, node);
+    } catch (const YAML::Exception&) {
+        return "invalid value for option: " + std::string(key);
+    }
+    if (!value)
+        return "invalid value for option: " + std::string(key);
+
+    {
+        std::lock_guard lock(m);
+        if (key == "no_display")
+            hide_hud.store(std::get<bool>(*value));
+        options_[std::string(key)] = std::move(*value);
+    }
+    return std::nullopt;
+}
+
 bool Config::parse_table_yaml(HudConfig& hud, YAML::Node doc) {
+    const int font_size = get<int>("font_size");
     std::lock_guard lock(m);
     hud.windows.clear();
-
-    const int font_size = get<int>("font_size");
     const auto hud_node = doc["hud"];
     if (hud_node) {
         for (const auto& window_node : hud_node["windows"]) {

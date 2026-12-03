@@ -122,12 +122,14 @@ using Cell = std::variant<TextCell, ValueCell, FormatCell, GraphCell, ProgressCe
 using MaybeCell = std::optional<Cell>;
 
 struct hudTable {
+    std::string font;
     float padding = 0.0f;
     int cols = 0;
     int font_size = 24;
     float col_gap = 8.0f;
     float row_gap = -2.0f;
     bool debug_cell_boxes = false;
+    bool trim_background = false;
     std::vector<std::vector<MaybeCell>> rows;
 };
 
@@ -138,6 +140,7 @@ struct HudWindow {
 };
 
 struct HudConfig {
+    std::string font = "default";
     std::vector<HudWindow> windows;
 
     HudConfig() {

@@ -23,6 +23,7 @@ class spdlogSink;
 class Layer;
 
 struct Fdinfo {
+    uint64_t generation = 0;
     uint64_t modifier = 0;
     uint32_t dmabuf_offset = 0;
     uint32_t stride = 0;
@@ -66,8 +67,6 @@ public:
     bool init();
     void stop();
 
-    std::atomic<uint64_t> hud_update_seq{1};
-
     void add_to_queue(uint64_t now) {
         static std::atomic<uint64_t> seq{0};
         add_to_queue(SampleType::Frame, seq.fetch_add(1, std::memory_order_relaxed), now);
@@ -76,8 +75,6 @@ public:
     void add_to_queue(SampleType type, uint64_t seq, uint64_t now) {
         if (is_incompatible())
             return;
-        if (type == SampleType::App)
-            hud_update_seq.fetch_add(1, std::memory_order_release);
         {
             std::shared_lock lock(samples_mtx);
             auto idx = samples_count.fetch_add(1, std::memory_order_relaxed);
@@ -93,11 +90,11 @@ public:
     std::atomic<bool> x11_focused{false};
 
     bool set_focused_seats(std::vector<std::string> seats) {
-        auto current = focused_seats.load();
-        if (current && *current == seats)
+        std::lock_guard lock(focused_seats_mtx);
+        if (focused_seats == seats)
             return false;
 
-        focused_seats.store(std::make_shared<const std::vector<std::string>>(std::move(seats)));
+        focused_seats = std::move(seats);
         return true;
     }
 
@@ -105,19 +102,24 @@ public:
     static bool is_incompatible() { return incompatible.load(); }
     bool on_connect();
     void send_resolution(uint32_t width, uint32_t height);
+    void set_hdr_status(HDR::State status) { hdr_status.store(status); }
     void send_spdlog(const int level, const char* file, const int line, const std::string& text);
     void send_import_failed();
     void send_semaphores(std::vector<int> sema);
     static unique_fd export_dmabuf_sync_file(int dmabuf_fd, bool write = false);
-    void frame_ready(int idx, unique_fd fd);
+    void frame_ready(int idx, unique_fd fd, uint64_t generation);
     void clear_frames() {
         std::lock_guard lock(sync_mtx);
         frame_queue.clear();
         last_hud_frame = {};
     }
 
-    int next_frame() {
+    int next_frame(uint64_t generation) {
         std::lock_guard lock(sync_mtx);
+        if (generation != import_generation.load(std::memory_order_acquire))
+            return -1;
+        while (!frame_queue.empty() && frame_queue.front().generation != generation)
+            frame_queue.pop_front();
         if (frame_queue.empty())
             return -1;
 
@@ -154,12 +156,10 @@ private:
     std::atomic<int> samples_count{0};
     std::atomic<uint64_t> samples_dropped{0};
     std::shared_mutex samples_mtx;
-    std::atomic<std::shared_ptr<const std::vector<std::string>>> focused_seats{
-        std::make_shared<const std::vector<std::string>>()};
+    std::mutex focused_seats_mtx;
+    std::vector<std::string> focused_seats;
     std::mutex sync_mtx;
     std::chrono::steady_clock::time_point last_hud_frame{};
-    std::atomic<bool> stop_wait {false};
-    std::thread wait_thread;
 
     std::mutex bus_mtx;
     sd_bus* bus = nullptr;
@@ -169,19 +169,17 @@ private:
     sd_bus_slot* frame_slot = nullptr;
     sd_bus_slot* incompatible_slot = nullptr;
     sd_bus_slot* disconnected_slot = nullptr;
-    int wake_fd = -1;
     int socket_fd = -1;
     std::shared_ptr<spdlog::logger> logger;
     std::deque<ready_frame> frame_queue;
-    int work_eventfd = -1;
     std::mutex work_mtx;
     std::queue<std::packaged_task<void()>> work_q;
-    sd_event* event = nullptr;
-    sd_event_source* work_src = nullptr;
+    bool bus_failed = false;
     uint32_t resolution_width = 0;
     uint32_t resolution_height = 0;
     uint32_t sent_resolution_width = 0;
     uint32_t sent_resolution_height = 0;
+    std::atomic<HDR::State> hdr_status{HDR::State::Unknown};
 
     static int on_dmabuf(sd_bus_message* m, void* userdata, sd_bus_error* ret_error);
     static int on_config(sd_bus_message* m, void* userdata, sd_bus_error* ret_error);
@@ -197,7 +195,7 @@ private:
     int push_queue();
     bool send_resolution_signal(uint32_t width, uint32_t height);
     int request_fd_from_server();
-    static int on_work_event(sd_event_source *s, int fd, uint32_t revents, void *userdata);
+    void process_work();
     template <class F>
     void post(F&& fn) {
         {
@@ -205,11 +203,7 @@ private:
             work_q.emplace(std::forward<F>(fn));
         }
 
-        uint64_t one = 1;
-        ssize_t n = write(work_eventfd, &one, sizeof(one));
-        (void)n;
     }
-    void sync_wait();
 };
 
 class spdlogSink final : public spdlog::sinks::base_sink<std::mutex>  {
